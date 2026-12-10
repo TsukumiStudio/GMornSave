@@ -56,11 +56,20 @@ func load_data(defaults: Dictionary) -> Dictionary:
 	_fill_missing(data, defaults)
 	return data
 
-## 失敗しても本体には触らない。
 func save(data: Dictionary) -> bool:
-	if not enabled:
+	return _save(data, Callable())
+
+## 検証はJSONを読み戻した辞書に対して行う。既存の保存や控えの読み取り条件には使わない。
+func save_validated(data: Dictionary, validate: Callable) -> bool:
+	if not validate.is_valid():
 		return false
-	if path.is_empty():
+	return _save(data, validate)
+
+func _save(data: Dictionary, validate: Callable) -> bool:
+	if not enabled or path.is_empty():
+		return false
+	if backup_suffix.is_empty() or temporary_suffix.is_empty() or backup_suffix == temporary_suffix:
+		save_failed.emit(path)
 		return false
 	DirAccess.make_dir_recursive_absolute(
 		ProjectSettings.globalize_path(path.get_base_dir()))
@@ -74,21 +83,17 @@ func save(data: Dictionary) -> bool:
 	var write_error := file.get_error()
 	file.close()
 	# 容量切れなどで書けたつもりで中身が欠けることがある。差し替える前に読み直す。
-	if write_error != OK or not is_readable(temporary):
+	if write_error != OK or not _accepts(temporary, validate):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(temporary))
 		push_warning("保存を書き出せなかったため前回の内容を残しました: %s" % path)
 		save_failed.emit(path)
 		return false
 	# 壊れた本体で控えを上書きすると、戻す先が無くなる。
 	var had_previous := FileAccess.file_exists(path) and is_readable(path)
-	if had_previous:
-		var backup_error := DirAccess.copy_absolute(
-			ProjectSettings.globalize_path(path),
-			ProjectSettings.globalize_path(backup_path()))
-		if backup_error != OK:
-			DirAccess.remove_absolute(ProjectSettings.globalize_path(temporary))
-			save_failed.emit(path)
-			return false
+	if had_previous and not _refresh_backup():
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(temporary))
+		save_failed.emit(path)
+		return false
 	var replace_error := DirAccess.rename_absolute(
 		ProjectSettings.globalize_path(temporary),
 		ProjectSettings.globalize_path(path))
@@ -96,7 +101,7 @@ func save(data: Dictionary) -> bool:
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(temporary))
 		save_failed.emit(path)
 		return false
-	if not is_readable(path):
+	if not _accepts(path, validate):
 		if had_previous:
 			DirAccess.rename_absolute(ProjectSettings.globalize_path(backup_path()), ProjectSettings.globalize_path(path))
 		else:
@@ -105,6 +110,29 @@ func save(data: Dictionary) -> bool:
 		return false
 	return true
 
+func _accepts(target: String, validate: Callable) -> bool:
+	if not validate.is_valid():
+		return is_readable(target)
+	var data := {}
+	return _apply_file(target, data) and bool(validate.call(data))
+
+func _backup_temporary_path() -> String:
+	return backup_path() + temporary_suffix
+
+func _refresh_backup() -> bool:
+	# コピーが途中で止まっても検証済みの控えを残す。
+	var staging := _backup_temporary_path()
+	var absolute_staging := ProjectSettings.globalize_path(staging)
+	if DirAccess.dir_exists_absolute(absolute_staging):
+		return false
+	if DirAccess.copy_absolute(ProjectSettings.globalize_path(path), absolute_staging) == OK \
+			and is_readable(staging) \
+			and DirAccess.rename_absolute(absolute_staging, ProjectSettings.globalize_path(backup_path())) == OK:
+		return true
+	if FileAccess.file_exists(staging):
+		DirAccess.remove_absolute(absolute_staging)
+	return false
+
 ## 控えと書きかけも消す。本体だけ消すと、次に読んだときに控えから戻ってくる。
 func erase() -> Error:
 	if not enabled:
@@ -112,7 +140,7 @@ func erase() -> Error:
 	var error := OK
 	if FileAccess.file_exists(path):
 		error = DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	for extra: String in [backup_path(), temporary_path()]:
+	for extra: String in [backup_path(), temporary_path(), _backup_temporary_path()]:
 		if FileAccess.file_exists(extra):
 			var extra_error := DirAccess.remove_absolute(ProjectSettings.globalize_path(extra))
 			if error == OK:
