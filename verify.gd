@@ -116,6 +116,21 @@ func _run() -> void:
 	assert(JSON.parse_string(FileAccess.get_file_as_string(PROBE_PATH)).money == 314,
 		"差替え後の検査失敗で前の保存を失った")
 	_clean()
+	var guarded: RefCounted = service.open(PROBE_PATH)
+	assert(guarded.save({"money": 100}))
+	assert(guarded.save({"money": 200}))
+	var validate := func(data: Dictionary) -> bool: return data.get("money", 0) > 0
+	assert(not guarded.save_validated({"money": -1}, validate), "形式検証で拒否した値が書けた")
+	assert(guarded.load_data({}).money == 200, "形式検証の失敗で本体が変わった")
+	var staging: String = guarded.backup_path() + ".tmp"
+	assert(DirAccess.make_dir_absolute(staging) == OK)
+	assert(not guarded.save_validated({"money": 300}, validate), "控えを安全に更新できないのに本体が書けた")
+	assert(guarded.load_data({}).money == 200, "控えの更新失敗で本体が変わった")
+	assert(JSON.parse_string(FileAccess.get_file_as_string(guarded.backup_path())).money == 100,
+		"控えの更新失敗で元の控えが変わった")
+	assert(DirAccess.remove_absolute(staging) == OK)
+	assert(guarded.save_validated({"money": 300}, validate), "控えの問題を解消した後も書けない")
+	_clean()
 	var slots = load("res://addons/gmorn_save/gmorn_save_snapshots.gd").new()
 	slots.save_path = PROBE_PATH
 	assert(slots.create_snapshot("確認用", {"money": 42, "day": 8}).is_empty())
