@@ -96,7 +96,7 @@ static func _end_write(target: String) -> void:
 	_write_lock.unlock()
 
 func _save_locked(data: Dictionary, validate: Callable) -> bool:
-	if backup_suffix.is_empty() or temporary_suffix.is_empty() or backup_suffix == temporary_suffix:
+	if backup_suffix.is_empty() or temporary_suffix.is_empty() or backup_suffix.nocasecmp_to(temporary_suffix) == 0:
 		return false
 	if DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir())) != OK:
 		return false
@@ -139,7 +139,13 @@ func _write_temporary(target: String, contents: String) -> Error:
 	return ERR_FILE_CANT_WRITE if not written and error == OK else error
 
 func _displaced_path(target: String) -> String:
-	return target + temporary_suffix + ".previous"
+	# 控えの接尾辞は変更できるため、既存の名前と重なる退避先を避ける。
+	var suffix := temporary_suffix + ".previous"
+	var reserved := [backup_suffix.to_lower(), temporary_suffix.to_lower(),
+		(backup_suffix + temporary_suffix).to_lower()]
+	while suffix.to_lower() in reserved:
+		suffix += ".previous"
+	return target + suffix
 
 func _restore_displaced(target: String) -> bool:
 	var displaced := _displaced_path(target)

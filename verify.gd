@@ -131,6 +131,22 @@ func _run() -> void:
 	assert(DirAccess.remove_absolute(staging) == OK)
 	assert(guarded.save_validated({"money": 300}, validate), "控えの問題を解消した後も書けない")
 	_clean()
+	var custom: RefCounted = service.open(PROBE_PATH)
+	custom.backup_suffix = ".tmp.previous"
+	assert(custom.save({"money": 100}) and custom.save({"money": 200}) and custom.save({"money": 300}),
+		"控えの接尾辞が退避先の既定名と同じときに保存できない")
+	assert(custom.load_data({}).money == 300, "接尾辞を変えると最新の本体を読めない")
+	assert(JSON.parse_string(FileAccess.get_file_as_string(custom.backup_path())).money == 200,
+		"接尾辞を変えると一世代前の控えが消える")
+	var original_backup := FileAccess.get_file_as_bytes(custom.backup_path())
+	assert(DirAccess.make_dir_absolute(custom.temporary_path()) == OK)
+	assert(not custom.save({"money": 400}), "一時ファイルの書き込み失敗を成功と扱った")
+	assert(FileAccess.file_exists(custom.backup_path()), "接尾辞が衝突すると書き込み失敗で控えが消える")
+	assert(FileAccess.get_file_as_bytes(custom.backup_path()) == original_backup,
+		"接尾辞が衝突すると書き込み失敗で控えが変わる")
+	assert(DirAccess.remove_absolute(custom.temporary_path()) == OK)
+	assert(custom.erase() == OK and not FileAccess.file_exists(custom.backup_path()),
+		"接尾辞を変えた控えの削除ができない")
 	var slots = load("res://addons/gmorn_save/gmorn_save_snapshots.gd").new()
 	slots.save_path = PROBE_PATH
 	assert(slots.create_snapshot("確認用", {"money": 42, "day": 8}).is_empty())
