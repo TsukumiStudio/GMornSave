@@ -118,7 +118,7 @@ GMornSaveで保存したJSONを [MornSaveServer](https://github.com/TsukumiStudi
 ### 機能
 
 - ローカル保存と独立した `.cloud.json` サイドカーへ資格情報と最新の保留データを保存
-- 起動後の `resume()` で中断した送信を再開
+- 起動後の `resume_committed()` で、保留中の送信に加えて予約前に中断したローカル保存も回収
 - HTTP失敗時は保留データを保持して再試行
 - 通常のゲーム実行では画面をJPEG（幅640px以内・100KiB以下）でMornDropへ送り、URLと撮影時刻をセーブに添付
 - エディタープラグイン処理・headlessからの送信は明示的な環境変数opt-inがない限り停止（Editorのゲーム実行は通常送信）
@@ -131,11 +131,11 @@ GMornSaveで保存したJSONを [MornSaveServer](https://github.com/TsukumiStudi
 
 ```gdscript
 GMornSaveCloud.submit(game_data, save_path)
-GMornSaveCloud.resume(save_path) # 起動時、通常保存をロードした後に呼ぶ
+GMornSaveCloud.resume_committed(save_path, committed_data) # 起動時に検証した本体の辞書
 ```
 
 
-セーブの送信は、保存が続く間は2秒の静かな間を待ってから最新1件を送ります。プロジェクト設定の `gmorn_save_cloud/min_interval_seconds`（秒、既定0）を置くと、前の送信からその秒数が経つまで待ち、間の保存は最新1件にまとめて送ります。保存のたびに送ると、サーバーの履歴が操作ごとに細かく積もるためです。待っている間に終了した分は `.cloud.json` に残り、次の起動の `resume()` で送ります。
+セーブの送信は、保存が続く間は2秒の静かな間を待ってから最新1件を送ります。プロジェクト設定の `gmorn_save_cloud/min_interval_seconds`（秒、既定0）を置くと、前の送信からその秒数が経つまで待ち、間の保存は最新1件にまとめて送ります。保存のたびに送ると、サーバーの履歴が操作ごとに細かく積もるためです。待っている間に終了した分は `.cloud.json` に残り、次の起動で送ります。本体と保留データの内容が違えば新しい番号で本体を送ります。本体がないときや控えから復元したときは `resume(save_path)` で保留分だけを再送します。同じ番号の再試行は同じ本文を使い、サーバーの応答とサイドカーの更新が成功してから送信済みになります。
 
 通常のゲーム実行でスクリーンショットを撮り、JPEGをMornDrop（`https://drop.tsukumistudio.com`）へアップロードします。新しい画像は最短120秒ごとにし、その間の保存には直近の画像URLを再利用します。取得失敗・上限超過・タイムアウト時もJSONのセーブは続きます。画像のURLとUTC撮影時刻はクラウドセーブAPIの`screenshot`項目に保存し、ゲームデータDictionaryには混ぜません。Editorプラグイン画面、headlessでは撮影しません。Editorから実行した通常のゲームは対象です。
 
