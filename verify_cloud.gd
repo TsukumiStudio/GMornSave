@@ -4,6 +4,7 @@ const CLOUD := preload("res://addons/gmorn_save/gmorn_save_cloud.gd")
 const STORE := preload("res://addons/gmorn_save/gmorn_save_store.gd")
 const SIDECAR := "user://gmorn_save_cloud_verify.json"
 const SAVE := "user://gmorn_save_cloud_verify.json.cloud.json"
+const RECOVERY := "user://gmorn_save_cloud_recovery.json"
 const IMAGE_SUCCESS := "user://gmorn_save_cloud_image_success.json.cloud.json"
 const IMAGE_FAILURE := "user://gmorn_save_cloud_image_failure.json.cloud.json"
 const IMAGE_URL := "https://drop.tsukumistudio.com/2026/09/23/0123456789abcdef0123456789abcdef.jpg"
@@ -14,6 +15,18 @@ class TestCloud extends CLOUD:
 	var image_requests: Array[PackedByteArray] = []
 	var save_requests: Array[Dictionary] = []
 	var persist_allowed := true
+	var registrations := 0
+	var acknowledgements: Array[int] = []
+
+	func _ready() -> void:
+		super._ready()
+		upload_finished.connect(func(revision: int, success: bool) -> void:
+			if success:
+				acknowledgements.append(revision))
+
+	func _request_registration(_endpoint: String) -> Error:
+		registrations += 1
+		return OK
 
 	func _capture_viewport_image() -> Image:
 		capture_count += 1
@@ -74,6 +87,8 @@ func _run() -> void:
 	cloud._sidecar_path = ""
 	assert(not cloud._load_sidecar(SIDECAR), "created a new registration despite a recoverable backup")
 	assert(not FileAccess.file_exists(SAVE), "wrote a new sidecar beside the backup")
+	if not _verify_committed_recovery():
+		return
 	if not await _verify_screenshot_flow():
 		return
 	# 送信の最短間隔。未設定なら2秒の静かな間だけ、設定すると前の送信からその秒数を待つ。
@@ -95,6 +110,97 @@ func _run() -> void:
 	_clean()
 	print("GMORN SAVE CLOUD VERIFY: PASS")
 	quit(0)
+
+func _verify_committed_recovery() -> bool:
+	OS.set_environment("GMORN_SAVE_CLOUD_TEST_OPT_IN", "1")
+	ProjectSettings.set_setting("gmorn_save_cloud/endpoint", "https://save.example.invalid")
+	var path := RECOVERY + ".cloud.json"
+	var local := {"day": 2, "chapters": {"1": [5, 0.123456789123456]}}
+	var cloud := _new_cloud()
+	_prime_registered_cloud(cloud, path)
+	cloud.free()
+	assert(_open_store(RECOVERY).save(local))
+	var committed: Dictionary = _open_store(RECOVERY).load_data({})
+
+	# The process stopped after replacing the primary file and before queuing its data.
+	cloud = _new_cloud()
+	cloud.resume_committed(RECOVERY, committed)
+	assert(cloud.save_requests.size() == 1 and cloud.save_requests[0].data == committed
+		and int(cloud.save_requests[0].revision) == 2, "A stale queued revision overtook the newer local save")
+	var sent: Dictionary = cloud.save_requests[0]
+	cloud._on_request_completed(HTTPRequest.RESULT_TIMEOUT, 0, [], PackedByteArray())
+	cloud.free()
+
+	# A lost response must replay the same revision and body, even across a restart.
+	cloud = _new_cloud()
+	cloud.resume_committed(RECOVERY, committed)
+	assert(cloud.save_requests == [sent], "Restart after a timeout changed the request")
+	cloud._on_request_completed(HTTPRequest.RESULT_SUCCESS, 200, [], '{"revision":2}'.to_utf8_buffer())
+	assert(cloud.acknowledgements.is_empty(), "An incomplete confirmation cleared the pending upload")
+	cloud._send_pending()
+	cloud.persist_allowed = false
+	_ack(cloud, 2)
+	assert(cloud.acknowledgements.is_empty(), "An acknowledgement was emitted before it reached disk")
+	assert(int(cloud._state.pending.get("revision", 0)) == 2,
+		"An unsaved acknowledgement discarded the retry in memory")
+	assert(_open_store(path).load_data({}).pending == sent, "The pending upload disappeared from disk")
+	cloud.persist_allowed = true
+	cloud._send_pending()
+	assert(cloud.save_requests[-1] == sent, "Retry after the acknowledgement write failed changed the payload")
+
+	# A later save must stay queued while the older request completes.
+	cloud.submit({"day": 3}, RECOVERY)
+	_ack(cloud, 2)
+	assert(cloud.acknowledgements == [2] and cloud._state.pending.data.day == 3,
+		"Confirming an older request cleared a more recent save")
+	cloud._send_pending()
+	_ack(cloud, 3)
+	assert(cloud.acknowledgements == [2, 3], "A persisted confirmation did not emit completion")
+	cloud.free()
+
+	cloud = _new_cloud()
+	cloud.resume_committed(RECOVERY, {"day": 3.0})
+	cloud.submit({"day": 3}, RECOVERY)
+	assert(cloud.save_requests.is_empty() and cloud._state.pending.is_empty() and cloud._state.revision == 3,
+		"An unchanged, acknowledged save was queued again")
+	# If reserving fails, the next save can persist the queue when storage recovers.
+	var next := {"day": 4, "nested": [0.123456789123456]}
+	assert(_open_store(RECOVERY).save(next))
+	cloud.persist_allowed = false
+	cloud.submit(next, RECOVERY)
+	assert(not cloud._retry.is_stopped() and cloud._state.revision == 4,
+		"A failed queue write did not leave the save scheduled for retry")
+	cloud.persist_allowed = true
+	cloud.submit(next, RECOVERY)
+	cloud._send_pending()
+	assert(cloud.save_requests.size() == 1 and int(cloud.save_requests[0].revision) == 4,
+		"The next save did not requeue the failed reservation at the same revision")
+	_ack(cloud, 4)
+	cloud.free()
+
+	cloud = _new_cloud()
+	cloud.resume_committed(RECOVERY, _open_store(RECOVERY).load_data({}))
+	assert(cloud.save_requests.is_empty(), "Reading an acknowledged fractional value from disk queued it again")
+	cloud.free()
+
+	# The very first local save can be committed with no sidecar at all.
+	_open_store(path).erase()
+	cloud = _new_cloud()
+	cloud.resume_committed(RECOVERY, committed)
+	assert(cloud.registrations == 1 and _open_store(path).load_data({}).pending.data == committed,
+		"The first local save was not persisted before registration")
+	cloud.free()
+	print("COMMITTED CLOUD RECOVERY VERIFY: PASS")
+	return true
+
+func _new_cloud() -> TestCloud:
+	var cloud := TestCloud.new()
+	root.add_child(cloud)
+	return cloud
+
+func _ack(cloud: TestCloud, revision: int) -> void:
+	var response := JSON.stringify({"revision": revision, "save_id": cloud._state.save_id})
+	cloud._on_request_completed(HTTPRequest.RESULT_SUCCESS, 200, [], response.to_utf8_buffer())
 
 func _open_store(path: String) -> RefCounted:
 	var store: RefCounted = STORE.new()
@@ -265,6 +371,8 @@ func _prime_registered_cloud(cloud: TestCloud, path: String) -> void:
 	assert(cloud._persist())
 
 func _clean() -> void:
+	_open_store(RECOVERY).erase()
+	_open_store(RECOVERY + ".cloud.json").erase()
 	for path in [SAVE, SAVE + ".bak", SAVE + ".tmp", IMAGE_SUCCESS, IMAGE_SUCCESS + ".bak", IMAGE_SUCCESS + ".tmp", IMAGE_FAILURE, IMAGE_FAILURE + ".bak", IMAGE_FAILURE + ".tmp", IMAGE_FAILURE + ".blocked"]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))

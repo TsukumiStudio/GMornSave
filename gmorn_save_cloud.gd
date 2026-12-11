@@ -36,31 +36,57 @@ func _ready() -> void:
 	_retry.timeout.connect(_send_pending)
 
 func submit(data: Dictionary, save_path: String) -> void:
-	if not _enabled():
+	if not _prepare(save_path):
 		return
-	if _request_kind != "" and (_request_sidecar_path != save_path + SIDECAR_SUFFIX or _request_endpoint != _endpoint()):
-		status_changed.emit("通信中は保存先とendpointを切り替えられません")
-		return
-	if not _load_sidecar(save_path):
-		return
-	_state["pending"] = {"data": data.duplicate(true), "revision": int(_state.get("revision", 0)) + 1}
-	_state["revision"] = _state.pending.revision
-	if not _persist():
+	_queue_latest(data)
+	if _state.pending.is_empty():
 		return
 	_retry.stop()
+	if not _persist():
+		if _request_kind.is_empty():
+			_retry_later()
+		return
 	_retry.start(_seconds_until_next_send())
 	status_changed.emit("クラウド保存を予約しました")
 
 func resume(save_path: String) -> void:
-	if not _enabled() or not FileAccess.file_exists(save_path + SIDECAR_SUFFIX):
+	if FileAccess.file_exists(save_path + SIDECAR_SUFFIX) and _prepare(save_path):
+		_send_pending()
+
+## Pass the validated primary file, not defaults, a backup, or a normalized in-memory snapshot.
+func resume_committed(save_path: String, data: Dictionary) -> void:
+	if data.is_empty():
+		resume(save_path)
 		return
+	if not _prepare(save_path):
+		return
+	_queue_latest(data)
+	_send_pending()
+
+func _prepare(save_path: String) -> bool:
+	if not _enabled():
+		return false
 	if _request_kind != "" and (_request_sidecar_path != save_path + SIDECAR_SUFFIX or _request_endpoint != _endpoint()):
 		status_changed.emit("通信中は保存先とendpointを切り替えられません")
+		return false
+	return _load_sidecar(save_path)
+
+func _queue_latest(data: Dictionary) -> void:
+	# Use the same JSON number types before and after a restart.
+	var normalized: Dictionary = JSON.parse_string(JSON.stringify(data))
+	var hash := _data_hash(normalized)
+	var pending: Dictionary = _state.pending
+	if not pending.is_empty():
+		if _data_hash(pending.data) == hash:
+			return
+	elif _state.get("acknowledged_hash", "") == hash:
 		return
-	if not _load_sidecar(save_path):
-		return
-	if _state.get("pending", {}) is Dictionary and not _state.pending.is_empty():
-		_send_pending()
+	var revision := int(_state.revision) + 1
+	_state.pending = {"data": normalized, "revision": revision}
+	_state.revision = revision
+
+func _data_hash(data: Dictionary) -> String:
+	return JSON.stringify(data).sha256_text()
 
 func _enabled() -> bool:
 	var endpoint := _endpoint()
@@ -144,6 +170,9 @@ func _valid_sidecar(value: Dictionary) -> bool:
 		and value.get("pending", null) is Dictionary
 	if not valid:
 		return false
+	if value.has("acknowledged_hash") and (not value.acknowledged_hash is String \
+			or not _is_hex_token(value.acknowledged_hash)):
+		return false
 	var has_user := value.has("user_id") or value.has("save_id") or value.has("write_token")
 	if has_user and (not value.get("user_id", null) is String or not value.get("save_id", null) is String \
 		or not value.get("write_token", null) is String or not _is_hex_token(String(value.write_token))):
@@ -194,11 +223,13 @@ func _send_pending() -> void:
 		return
 	var endpoint := _endpoint()
 	if not _state.has("user_id"):
+		if not _persist():
+			_retry_later()
+			return
 		_request_endpoint = endpoint
 		_request_sidecar_path = _sidecar_path
 		_request_kind = "register"
-		var err := _http.request(endpoint + "/v1/users", ["Content-Type: application/json"], HTTPClient.METHOD_POST,
-			JSON.stringify({"project_id": _state.project_id, "registration_key": _state.registration_key}))
+		var err := _request_registration(endpoint)
 		if err != OK:
 			_retry_later()
 		return
@@ -244,6 +275,10 @@ func _send_save(endpoint: String) -> void:
 	if err != OK:
 		_retry_later()
 
+func _request_registration(endpoint: String) -> Error:
+	return _http.request(endpoint + "/v1/users", ["Content-Type: application/json"], HTTPClient.METHOD_POST,
+		JSON.stringify({"project_id": _state.project_id, "registration_key": _state.registration_key}))
+
 func _request_save(endpoint: String, headers: PackedStringArray, body: String) -> Error:
 	return _http.request(endpoint + "/v1/saves/" + String(_state.save_id), headers, HTTPClient.METHOD_PUT, body)
 
@@ -285,13 +320,24 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		_send_pending()
 		return
 	if kind == "save":
-		if int(response.get("revision", -1)) != _sent_revision or String(response.get("save_id", _state.save_id)) != String(_state.save_id):
+		var revision: Variant = response.get("revision")
+		if not _is_integer_number(revision) or int(revision) != _sent_revision \
+				or response.get("save_id") != _state.save_id:
 			_retry_later()
 			return
 		var done_revision := _sent_revision
-		if int(_state.pending.get("revision", 0)) == _sent_revision:
+		var pending: Dictionary = _state.pending
+		var previous_hash: Variant = _state.get("acknowledged_hash")
+		if int(pending.get("revision", 0)) == done_revision:
+			_state.acknowledged_hash = _data_hash(pending.data)
 			_state.pending = {}
 		if not _persist():
+			# The same revision can be retried if the server accepted it but the local acknowledgement did not stick.
+			_state.pending = pending
+			if previous_hash == null:
+				_state.erase("acknowledged_hash")
+			else:
+				_state.acknowledged_hash = previous_hash
 			_retry_later()
 			return
 		upload_finished.emit(done_revision, true)
