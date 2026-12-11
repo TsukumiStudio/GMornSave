@@ -24,6 +24,9 @@ var enabled := true
 var backup_suffix := ".bak"
 var temporary_suffix := ".tmp"
 
+static var _write_lock := Mutex.new()
+static var _active_paths := {}
+
 var last_outcome: Outcome = Outcome.MISSING
 
 func backup_path() -> String:
@@ -36,19 +39,20 @@ func temporary_path() -> String:
 ## 使い回すと、返した辞書へ書き込んだ内容が次の呼び出しの既定値になる。
 func load_data(defaults: Dictionary) -> Dictionary:
 	var data := defaults.duplicate(true)
-	if _apply_file(path, data):
+	if _apply_file(path, data) or _apply_file(_displaced_path(path), data):
 		last_outcome = Outcome.LOADED
 		_fill_missing(data, defaults)
 		return data
 	# 差し替え中の中断や同期で本体だけ消える場合も、控えから戻す。
-	if _apply_file(backup_path(), data):
+	if _apply_file(_backup_temporary_path(), data) or _apply_file(backup_path(), data) \
+			or _apply_file(_displaced_path(backup_path()), data):
 		last_outcome = Outcome.RESTORED_FROM_BACKUP
 		_fill_missing(data, defaults)
 		push_warning("保存を読めなかったため控えから戻しました: %s" % backup_path())
 		restored_from_backup.emit(backup_path())
 		return data
 	# 無いのか読めないのかを区別する。呼ぶ側は無いときだけ旧版からの引き継ぎを試す。
-	if not FileAccess.file_exists(path) and not FileAccess.file_exists(backup_path()):
+	if not [path, _displaced_path(path), backup_path(), _displaced_path(backup_path()), _backup_temporary_path()].any(FileAccess.file_exists):
 		last_outcome = Outcome.MISSING
 	else:
 		last_outcome = Outcome.UNREADABLE
@@ -68,47 +72,105 @@ func save_validated(data: Dictionary, validate: Callable) -> bool:
 func _save(data: Dictionary, validate: Callable) -> bool:
 	if not enabled or path.is_empty():
 		return false
+	var absolute := ProjectSettings.globalize_path(path).simplify_path()
+	if not _begin_write(absolute):
+		save_failed.emit(path)
+		return false
+	var success := _save_locked(data, validate)
+	_end_write(absolute)
+	if not success:
+		save_failed.emit(path)
+	return success
+
+static func _begin_write(target: String) -> bool:
+	_write_lock.lock()
+	var available := not _active_paths.has(target)
+	if available:
+		_active_paths[target] = true
+	_write_lock.unlock()
+	return available
+
+static func _end_write(target: String) -> void:
+	_write_lock.lock()
+	_active_paths.erase(target)
+	_write_lock.unlock()
+
+func _save_locked(data: Dictionary, validate: Callable) -> bool:
 	if backup_suffix.is_empty() or temporary_suffix.is_empty() or backup_suffix == temporary_suffix:
-		save_failed.emit(path)
 		return false
-	DirAccess.make_dir_recursive_absolute(
-		ProjectSettings.globalize_path(path.get_base_dir()))
+	if DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir())) != OK:
+		return false
+	if not _restore_displaced(path) or not _restore_displaced(backup_path()):
+		return false
 	var temporary := temporary_path()
-	var file := FileAccess.open(temporary, FileAccess.WRITE)
-	if file == null:
-		save_failed.emit(path)
+	if _write_temporary(temporary, JSON.stringify(data, "\t")) != OK or not _accepts(temporary, validate):
+		_remove_file(temporary)
 		return false
-	file.store_string(JSON.stringify(data, "\t"))
-	file.flush()
-	var write_error := file.get_error()
-	file.close()
-	# 容量切れなどで書けたつもりで中身が欠けることがある。差し替える前に読み直す。
-	if write_error != OK or not _accepts(temporary, validate):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(temporary))
-		push_warning("保存を書き出せなかったため前回の内容を残しました: %s" % path)
-		save_failed.emit(path)
-		return false
+
 	# 壊れた本体で控えを上書きすると、戻す先が無くなる。
 	var had_previous := FileAccess.file_exists(path) and is_readable(path)
-	if had_previous and not _refresh_backup():
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(temporary))
-		save_failed.emit(path)
+	var staging := _backup_temporary_path()
+	if had_previous and not _stage_backup(staging):
+		_remove_file(temporary)
 		return false
-	var replace_error := DirAccess.rename_absolute(
-		ProjectSettings.globalize_path(temporary),
-		ProjectSettings.globalize_path(path))
-	if replace_error != OK:
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(temporary))
-		save_failed.emit(path)
-		return false
-	if not _accepts(path, validate):
+	if _replace(temporary, path) != OK:
+		_remove_file(temporary)
 		if had_previous:
-			DirAccess.rename_absolute(ProjectSettings.globalize_path(backup_path()), ProjectSettings.globalize_path(path))
+			_remove_file(staging)
+		return false
+	if not _accepts(path, validate) or (had_previous and _replace(staging, backup_path()) != OK):
+		if had_previous:
+			# 控えは最後に差し替えるので、失敗時は旧本体だけを元に戻す。
+			if _replace(staging, path) != OK:
+				push_warning("保存の差し戻しに失敗したため、差し替え前の本体を一時ファイルに残しました")
 		else:
-			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-		save_failed.emit(path)
+			_remove_file(path)
 		return false
 	return true
+
+func _write_temporary(target: String, contents: String) -> Error:
+	var file := FileAccess.open(target, FileAccess.WRITE)
+	if file == null:
+		return FileAccess.get_open_error()
+	var written := file.store_string(contents)
+	file.flush()
+	var error := file.get_error()
+	file.close()
+	return ERR_FILE_CANT_WRITE if not written and error == OK else error
+
+func _displaced_path(target: String) -> String:
+	return target + temporary_suffix + ".previous"
+
+func _restore_displaced(target: String) -> bool:
+	var displaced := _displaced_path(target)
+	if not FileAccess.file_exists(displaced):
+		return true
+	if FileAccess.file_exists(target):
+		return DirAccess.remove_absolute(ProjectSettings.globalize_path(displaced)) == OK
+	return _rename(displaced, target) == OK
+
+func _replace(source: String, destination: String) -> Error:
+	# Windows の rename は既存の宛先を削除してから移動する。退避先を持たせ、
+	# 宛先が空く間に終了しても、次の読み込みで差し替え前の内容を拾えるようにする。
+	var displaced := _displaced_path(destination)
+	if FileAccess.file_exists(destination):
+		var displace_error := _rename(destination, displaced)
+		if displace_error != OK:
+			return displace_error
+	var error := _rename(source, destination)
+	if error == OK:
+		_remove_file(displaced)
+	elif not _restore_displaced(destination):
+		push_warning("ファイルの差し戻しに失敗したため、差し替え前の内容を退避先に残しました")
+	return error
+
+func _rename(source: String, destination: String) -> Error:
+	return DirAccess.rename_absolute(
+		ProjectSettings.globalize_path(source), ProjectSettings.globalize_path(destination))
+
+func _remove_file(target: String) -> void:
+	if FileAccess.file_exists(target):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(target))
 
 func _accepts(target: String, validate: Callable) -> bool:
 	if not validate.is_valid():
@@ -119,32 +181,32 @@ func _accepts(target: String, validate: Callable) -> bool:
 func _backup_temporary_path() -> String:
 	return backup_path() + temporary_suffix
 
-func _refresh_backup() -> bool:
-	# コピーが途中で止まっても検証済みの控えを残す。
-	var staging := _backup_temporary_path()
+func _stage_backup(staging: String) -> bool:
 	var absolute_staging := ProjectSettings.globalize_path(staging)
 	if DirAccess.dir_exists_absolute(absolute_staging):
 		return false
-	if DirAccess.copy_absolute(ProjectSettings.globalize_path(path), absolute_staging) == OK \
-			and is_readable(staging) \
-			and DirAccess.rename_absolute(absolute_staging, ProjectSettings.globalize_path(backup_path())) == OK:
+	if DirAccess.copy_absolute(ProjectSettings.globalize_path(path), absolute_staging) == OK and is_readable(staging):
 		return true
-	if FileAccess.file_exists(staging):
-		DirAccess.remove_absolute(absolute_staging)
+	_remove_file(staging)
 	return false
 
 ## 控えと書きかけも消す。本体だけ消すと、次に読んだときに控えから戻ってくる。
 func erase() -> Error:
 	if not enabled:
 		return OK
+	var absolute := ProjectSettings.globalize_path(path).simplify_path()
+	if not _begin_write(absolute):
+		return ERR_BUSY
 	var error := OK
 	if FileAccess.file_exists(path):
 		error = DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	for extra: String in [backup_path(), temporary_path(), _backup_temporary_path()]:
+	for extra: String in [backup_path(), temporary_path(), _backup_temporary_path(),
+			_displaced_path(path), _displaced_path(backup_path())]:
 		if FileAccess.file_exists(extra):
 			var extra_error := DirAccess.remove_absolute(ProjectSettings.globalize_path(extra))
 			if error == OK:
 				error = extra_error
+	_end_write(absolute)
 	return error
 
 func is_readable(target: String) -> bool:
