@@ -107,6 +107,33 @@ store.enabled = false                        # 書き出しだけ止める（読
 ./verify.sh
 ```
 
+## 同意した JSON だけを送る
+
+MornSaveServer の `POST /v1/saves` 用。初期状態はオフ。設定とゲーム内での同意を分ける。スクリーンショットやローカルファイルは送らない。
+
+```gdscript
+var share := preload("res://addons/gmorn_save/gmorn_save_json.gd").new()
+
+func _ready() -> void:
+    add_child(share)
+    if not share.configure("mask-demo", "http://127.0.0.1:8787"):
+        return
+    # 設定画面の初期値は share.saves_enabled()。削除中は share.erasing() が true。
+
+func on_consent_confirmed(allowed: bool) -> void:
+    if not share.change_consent(allowed):
+        push_warning("送信設定を変更できません")
+
+func on_local_save(broken: Array) -> void:
+    share.submit_json({"version": 1, "broken": broken})
+```
+
+- `configure` はツリーに追加した後に1回呼ぶ。プロジェクト ID は半角英数字、ハイフン、アンダースコアで1〜64文字。送信先は HTTPS のオリジン。手元では上記のループバックも使える。ヘッドレス検証は `GMORN_SAVE_CLOUD_TEST_OPT_IN=1` が必要。
+- 同意後の保存時に `submit_json` を呼ぶ。JSON の値をそのまま渡す。JSON 文字列に変換してから渡すと文字列として保存される。本文全体で256 KiB まで。送信対象はゲーム側で同意を得た値に絞る。ログイン情報やプレイヤーの自由入力は含めない。
+- 登録は自動。短時間の変更は最新1件にまとめる。通信失敗後は保留を再送する。サーバーで受信済みのときは再送分が新しい履歴に残る。
+- 同意を取り消すと保留を破棄して登録・履歴を削除する。削除完了まで再同意できない。`consent_changed` で状態を更新する。オフライン時は次の起動でも削除を再試行する。
+- `user://share-<プロジェクトID>.cloud.json` には同意、登録情報、送信待ちが入る。配布や同期の対象から外す。紛失や送信先の変更で登録情報が使えなくなると、端末から削除できない。
+
 ## クラウド保存（GMornSaveCloud）
 
 GMornSaveで保存したJSONを [MornSaveServer](https://github.com/TsukumiStudio/MornSaveServer) へバックアップする。旧アドオン GMornSaveSaver を併用しない（同じ `.cloud.json` を二重に書く）。設定は `gmorn_save_cloud/*`、環境変数は `GMORN_SAVE_CLOUD_*`。
