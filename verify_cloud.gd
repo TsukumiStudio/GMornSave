@@ -1,5 +1,6 @@
 extends SceneTree
 
+const SHARE := preload("res://addons/gmorn_save/gmorn_save_json.gd")
 const CLOUD := preload("res://addons/gmorn_save/gmorn_save_cloud.gd")
 const STORE := preload("res://addons/gmorn_save/gmorn_save_store.gd")
 const SIDECAR := "user://gmorn_save_cloud_verify.json"
@@ -91,6 +92,8 @@ func _run() -> void:
 		return
 	if not await _verify_screenshot_flow():
 		return
+	_verify_save_responses()
+	_verify_json_consent()
 	# 送信の最短間隔。未設定なら2秒の静かな間だけ、設定すると前の送信からその秒数を待つ。
 	var paced = CLOUD.new()
 	root.add_child(paced)
@@ -358,6 +361,72 @@ func _verify_screenshot_flow() -> bool:
 		test_cloud.queue_free()
 	print("SCREENSHOT JSON FLOW VERIFY: PASS")
 	return true
+
+func _verify_save_responses() -> void:
+	var cloud := CLOUD.new()
+	var share := SHARE.new()
+	var response := {"save_id": "save", "user_id": "owner", "revision": 2}
+	for client in [cloud, share]:
+		client._state = {"save_id": "save", "user_id": "owner"}
+		client._sent_revision = 2
+		assert(client._matches_save(response))
+		assert(not client._matches_save(response.merged({"save_id": "other"}, true)))
+		for invalid in [0, 2.5, "2", null]:
+			assert(not client._matches_save(response.merged({"revision": invalid}, true)))
+	# Only POST uses the server's history revision.
+	response.revision = 7
+	assert(not cloud._matches_save(response))
+	assert(share._matches_save(response))
+	response.user_id = "other"
+	assert(not share._matches_save(response))
+	cloud.free()
+	share.free()
+	print("SAVE RESPONSE VERIFY: PASS")
+
+func _verify_json_consent() -> void:
+	var listener := TCPServer.new()
+	assert(listener.listen(0, "127.0.0.1") == OK)
+	var endpoint := "http://127.0.0.1:%d" % listener.get_local_port()
+	var cloud := SHARE.new()
+	root.add_child(cloud)
+	assert(not cloud.configure("bad/project", endpoint))
+	assert(not cloud.configure("demo", "http://example.invalid"))
+	assert(cloud.configure("demo", endpoint))
+	cloud.resume_committed(cloud._path, {"local_only": true})
+	cloud.submit_json({"skip": true})
+	assert(not cloud.saves_enabled() and cloud._state.is_empty() and cloud._retry.is_stopped())
+	assert(not listener.is_connection_available())
+	assert(cloud.change_consent(true))
+	cloud.resume_committed(cloud._path, {"local_only": true})
+	assert(cloud._state.pending.is_empty() and cloud._request_kind.is_empty())
+	cloud.submit_json("x".repeat(256 * 1024))
+	assert(cloud._state.pending.is_empty())
+	cloud.submit_json([null, false, 9223372036854775807])
+	var path := cloud._sidecar_path
+	cloud.free()
+	var wrong := SHARE.new()
+	root.add_child(wrong)
+	assert(not wrong.configure("demo", "https://example.invalid") and wrong.blocked)
+	wrong.free()
+	var resumed := SHARE.new()
+	root.add_child(resumed)
+	assert(resumed.configure("demo", endpoint) and resumed.saves_enabled())
+	assert(resumed._request_kind == "register" and resumed._http.max_redirects == 0)
+	var body := resumed._payload(resumed._state.pending.data.json, "user")
+	assert(body == '{"project_id":"demo","user_id":"user","data":[null,false,9223372036854775807]}')
+	assert(resumed._request_screenshot_upload(endpoint, PackedByteArray()) == ERR_UNAVAILABLE)
+	assert(resumed.change_consent(false))
+	assert(resumed._state.pending.is_empty() and resumed._request_kind == "erase")
+	assert(not resumed.change_consent(true))
+	resumed.free()
+	var retry := SHARE.new()
+	root.add_child(retry)
+	assert(retry.configure("demo", endpoint) and retry.erasing() and not retry.saves_enabled())
+	assert(retry._request_kind == "erase" and retry._state.pending.is_empty())
+	retry.free()
+	listener.stop()
+	assert(_open_store(path).erase() == OK)
+	print("PRIVATE JSON CONSENT VERIFY: PASS")
 
 func _prime_registered_cloud(cloud: TestCloud, path: String) -> void:
 	cloud._sidecar_path = path

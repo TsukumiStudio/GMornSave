@@ -320,9 +320,7 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		_send_pending()
 		return
 	if kind == "save":
-		var revision: Variant = response.get("revision")
-		if not _is_integer_number(revision) or int(revision) != _sent_revision \
-				or response.get("save_id") != _state.save_id:
+		if not _matches_save(response):
 			_retry_later()
 			return
 		var done_revision := _sent_revision
@@ -345,6 +343,11 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		status_changed.emit("クラウド保存済み")
 		if not _state.pending.is_empty():
 			_retry.start(_seconds_until_next_send())
+
+func _matches_save(response: Dictionary) -> bool:
+	var revision: Variant = response.get("revision")
+	return _is_integer_number(revision) and int(revision) == _sent_revision \
+			and response.get("save_id") == _state.save_id
 
 func _on_screenshot_completed(result: int, code: int, body: PackedByteArray, endpoint: String) -> void:
 	_http.timeout = 30.0
