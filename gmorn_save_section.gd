@@ -60,9 +60,13 @@ func _create_panel(path: String) -> Control:
 	_refresh_updated(panel, path)
 	return panel
 
-func _refresh_updated(panel: Control, path: String) -> void:
+func _refresh_updated(panel: Control, path: String = "") -> void:
+	var update_path: String = path
+	if update_path.is_empty():
+		var snapshots: Node = panel.get_node("Snapshots")
+		update_path = String(snapshots.get("save_path"))
 	var label := panel.get_node("%FileName") as Label
-	label.text = "今のセーブ（%s）" % updated_text(path)
+	label.text = "今のセーブ（%s）" % updated_text(update_path)
 
 func updated_text(path := save_path) -> String:
 	if not FileAccess.file_exists(path):
